@@ -15,6 +15,7 @@ use aidoku::{
 	},
 	prelude::*,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 pub trait Impl {
 	fn new() -> Self;
@@ -75,7 +76,9 @@ pub trait Impl {
 
 		Ok(MangaPageResult {
 			entries: html
-				.select(".utao .uta .imgu, .listupd .bs .bsx, .listo .bs .bsx")
+				.select(
+					".utao .uta .imgu, .listupd .bs .bsx, .listo .bs .bsx, .mrc-titles .mrc-title",
+				)
 				.map(|els| {
 					els.filter_map(|el| {
 						let link = el.select_first("a")?;
@@ -155,25 +158,40 @@ pub trait Impl {
 				.and_then(|el| el.text())
 				.map(|text| self.get_manga_status(&text))
 				.unwrap_or_default();
-			let tags = manga.tags.as_deref().unwrap_or(&[]);
-			manga.content_rating =
-				if params.mark_all_nsfw || html.select_first(".restrictcontainer").is_some() {
-					ContentRating::NSFW
-				} else if tags.iter().any(|e| e == "Ecchi") {
-					ContentRating::Suggestive
-				} else {
-					ContentRating::Safe
-				};
-			manga.viewer = details_element
-				.select_first(&params.series_type_selector)
-				.and_then(|el| el.text())
-				.map(|text| match text.to_lowercase().as_str() {
-					"manga" | "one-shot" | "oneshot" | "doujinshi" => Viewer::RightToLeft,
-					"manhua" | "manhwa" => Viewer::Webtoon,
-					"comic" => Viewer::LeftToRight,
-					_ => Viewer::Unknown,
-				})
-				.unwrap_or_default();
+			let has_tag = |names: &[&str]| {
+				manga
+					.tags
+					.iter()
+					.flatten()
+					.any(|tag| names.iter().any(|name| tag.eq_ignore_ascii_case(name)))
+			};
+			manga.content_rating = if params.mark_all_nsfw
+				|| html.select_first(".restrictcontainer").is_some()
+				|| has_tag(&["adult", "erotica", "hentai", "smut"])
+			{
+				ContentRating::NSFW
+			} else if has_tag(&["ecchi", "mature"]) {
+				ContentRating::Suggestive
+			} else {
+				ContentRating::Safe
+			};
+			manga.viewer = params.viewer_override.unwrap_or_else(|| {
+				details_element
+					.select_first(&params.series_type_selector)
+					.and_then(|el| {
+						// The type can be only in its link's address.
+						el.text()
+							.filter(|text| !text.is_empty())
+							.or_else(|| Some(el.attr("href")?.rsplit_once("type=")?.1.into()))
+					})
+					.map(|text| match text.to_lowercase().as_str() {
+						"manga" | "one-shot" | "oneshot" | "doujinshi" => Viewer::RightToLeft,
+						"manhua" | "manhwa" => Viewer::Webtoon,
+						"comic" => Viewer::LeftToRight,
+						_ => Viewer::Unknown,
+					})
+					.unwrap_or_default()
+			});
 
 			send_partial_result(&manga);
 		}
@@ -281,6 +299,24 @@ pub trait Impl {
 		let url = format!("{}{}", params.base_url, chapter.key);
 		let response = Request::get(&url)?.string()?;
 		let html = Html::parse_fragment_with_url(&response, &url)?;
+		// A cache plugin can move the reader's script into a base64 `data:` url.
+		let reader = html
+			.select_first("script[src^='data:text/javascript;base64,dHNfcmVhZGVyLnJ1bih7']")
+			.and_then(|script| script.attr("src"))
+			.and_then(|src| STANDARD.decode(src.split_once(',')?.1).ok())
+			.and_then(|bytes| String::from_utf8(bytes).ok())
+			.unwrap_or(response);
+
+		if reader.contains("\"is_novel\":true") {
+			let text = helpers::novel_text(&html);
+			if text.is_empty() {
+				bail!("No text found");
+			}
+			return Ok(vec![Page {
+				content: PageContent::text(text),
+				..Default::default()
+			}]);
+		}
 
 		let pages: Vec<Page> = html
 			.select("div#readerarea img")
@@ -299,8 +335,8 @@ pub trait Impl {
 			return Ok(pages);
 		}
 
-		if response.contains("\"images\":") {
-			Ok(helpers::extract_images(&response)
+		if reader.contains("\"images\":") {
+			Ok(helpers::extract_images(&reader)
 				.into_iter()
 				.map(|url| Page {
 					content: PageContent::url(url),
@@ -461,12 +497,15 @@ pub trait Impl {
 			}
 		}
 
-		if let Some(chapter_lists) = html.select(".postbody > .bixbox") {
+		if let Some(chapter_lists) = html
+			.select(".postbody > .bixbox, .mrc-latest > .bixbox, .mrc-slider, .mrc-home .mrc-panel")
+		{
 			for list in chapter_lists {
 				let Some(title) = list
 					.select_first("h2")
 					.and_then(|h2| h2.own_text())
 					.map(|s| s.trim().into())
+					.or_else(|| list.has_class("mrc-slider").then(|| "Featured".into()))
 				else {
 					continue;
 				};
@@ -518,22 +557,31 @@ pub trait Impl {
 						},
 					});
 				} else {
+					// A row split into genre tabs repeats a series under each of its genres.
+					let mut keys: Vec<String> = Vec::new();
 					let entries: Vec<Link> = list
-						.select(".listupd > div > .bs")
+						.select(".listupd > div > .bs, .mrc-slide, .mrc-card")
 						.map(|els| {
 							els.filter_map(|el| {
-								let link = el.select_first("a")?;
-								let manga_key = link
+								let link = el
+									.select_first("a[title]")
+									.or_else(|| el.select_first("a"))?;
+								let manga_key: String = link
 									.attr("href")?
 									.strip_prefix_or_self(&params.base_url)
 									.into();
+								if keys.contains(&manga_key) {
+									return None;
+								}
+								keys.push(manga_key.clone());
+								let image = el.select_first("img");
 								Some(
 									Manga {
 										key: manga_key,
-										title: link.attr("title")?,
-										cover: el
-											.select_first("img")
-											.and_then(|img| img.img_attr()),
+										title: link
+											.attr("title")
+											.or_else(|| image.as_ref()?.attr("alt"))?,
+										cover: image.and_then(|img| img.img_attr()),
 										..Default::default()
 									}
 									.into(),
