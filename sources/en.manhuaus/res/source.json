@@ -2,13 +2,13 @@
 	"info": {
 		"id": "en.manhuaus",
 		"name": "ManhuaUS",
-		"version": 7,
+		"version": 8,
 		"minAppVersion": "0.7.1",
-		"url": "https://manhuaus.com",
+		"url": "https://manhuaus.club",
 		"contentRating": 1,
 		"languages": ["en"]
 	},
 	"config": {
-		"breakingChangeVersion": 5
+		"breakingChangeVersion": 8
 	}
 }

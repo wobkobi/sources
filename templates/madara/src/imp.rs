@@ -86,12 +86,19 @@ pub trait Impl {
 		needs_chapters: bool,
 	) -> Result<Manga> {
 		let url = format!("{}{}", params.base_url, manga.key);
-		let html = self.modify_request(params, Request::get(&url)?)?.html()?;
+		let response = self.modify_request(params, Request::get(&url)?)?.send()?;
+		// Fail on a removed series instead of parsing its error page into empty
+		// details, which the app would save over the stored ones.
+		if response.status_code() == 404 {
+			bail!("Series not found");
+		}
+		let html = response.get_html()?;
 
 		if needs_details {
 			manga.title = html
 				.select_first(&params.details_title_selector)
 				.and_then(|e| e.own_text())
+				.map(|title| title.trim().into())
 				.unwrap_or(manga.title);
 			manga.cover = html
 				.select_first(&params.details_cover_selector)
@@ -109,7 +116,7 @@ pub trait Impl {
 			});
 			manga.description = html
 				.select_first(&params.details_description_selector)
-				.and_then(|div| div.text_with_newlines())
+				.and_then(|div| div.text_with_newlines().or_else(|| div.text()))
 				.map(|t| t.trim().into());
 			manga.tags = html
 				.select(&params.details_tag_selector)
