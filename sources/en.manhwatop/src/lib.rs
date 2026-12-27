@@ -1,18 +1,18 @@
 #![no_std]
 use aidoku::{
-	Chapter, HomeComponent, HomeComponentValue, HomeLayout, Manga, MangaWithChapter, Result,
-	Source,
+	Chapter, HomeComponent, HomeComponentValue, HomeLayout, Manga, MangaWithChapter, Page,
+	PageContent, Result, Source,
 	alloc::Vec,
 	helpers::string::StripPrefixOrSelf,
 	imports::{
 		html::{Document, Element},
-		net::Request,
+		net::{HttpMethod, Request},
 	},
 	prelude::*,
 };
 use madara::{
 	Impl, Madara, Params,
-	helpers::{ElementImageAttr, find_first_f32, parse_chapter_date},
+	helpers::{ElementImageAttr, checked, find_first_f32, parse_chapter_date},
 };
 
 const BASE_URL: &str = "https://manhwatop.com";
@@ -48,6 +48,67 @@ impl Impl for Manhwatop {
 			.modify_request(params, Request::get(BASE_URL)?)?
 			.html()?;
 		Ok(parse_home(&html, params))
+	}
+
+	/// Skip the series page when only chapters are wanted, as in a library refresh.
+	/// The site takes several seconds to build that page, but answers the chapter
+	/// list on its own in under one.
+	fn get_manga_update(
+		&self,
+		params: &Params,
+		mut manga: Manga,
+		needs_details: bool,
+		needs_chapters: bool,
+	) -> Result<Manga> {
+		if needs_details || !needs_chapters {
+			return Stock.get_manga_update(params, manga, needs_details, needs_chapters);
+		}
+		let url = format!("{BASE_URL}{}", manga.key);
+		let request = Request::post(format!("{}/ajax/chapters", url.trim_end_matches('/')))?
+			.header("Referer", &format!("{BASE_URL}/"))
+			.header("X-Requested-With", "XMLHttpRequest");
+		// A removed series answers 404 here too, which `checked` turns into an error.
+		let html = checked(self.send_request(params, request)?)?.get_html()?;
+		manga.chapters = html.select(&params.chapter_selector).map(|els| {
+			els.filter_map(|el| self.parse_chapter_element(params, el))
+				.collect()
+		});
+		Ok(manga)
+	}
+
+	/// Fail at once when the chapter's image server is down.
+	///
+	/// Each chapter's images live on one of several servers, and some of them are down.
+	/// Cloudflare answers for those with a 52x, which makes the app wait a minute and
+	/// retry every image, holding up the download queue. The app drops a chapter from
+	/// the queue as failed when its page list fails.
+	fn get_page_list(&self, params: &Params, manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
+		let pages = Stock.get_page_list(params, manga, chapter)?;
+		if let Some(PageContent::Url(url, _)) = pages.first().map(|page| &page.content) {
+			// Only a definite 52x counts: a failed check must not block a good chapter.
+			let status = Request::new(url, HttpMethod::Head)
+				.ok()
+				.and_then(|request| request.timeout(10.0).send().ok())
+				.map(|response| response.status_code());
+			if let Some(status @ 520..=523) = status {
+				bail!("The site's image server for this chapter is down (HTTP {status})");
+			}
+		}
+		Ok(pages)
+	}
+}
+
+/// The template's own behaviour, which an overridden trait method can't call on
+/// itself.
+struct Stock;
+
+impl Impl for Stock {
+	fn new() -> Self {
+		Self
+	}
+
+	fn params(&self) -> Params {
+		Manhwatop.params()
 	}
 }
 
