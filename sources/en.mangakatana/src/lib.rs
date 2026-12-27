@@ -1,7 +1,8 @@
 #![no_std]
 use aidoku::{
-	Chapter, ContentRating, DeepLinkHandler, DeepLinkResult, FilterValue, Manga, MangaPageResult,
-	MangaStatus, MigrationHandler, Page, PageContent, Result, Source, UpdateStrategy, Viewer,
+	Chapter, ContentRating, DeepLinkHandler, DeepLinkResult, FilterValue, ImageRequestProvider,
+	Manga, MangaPageResult, MangaStatus, MigrationHandler, Page, PageContent, PageContext, Result,
+	Source, UpdateStrategy, Viewer,
 	alloc::{String, Vec, vec},
 	imports::{defaults::defaults_get, html::Document, html::Element, net::Request},
 	prelude::*,
@@ -281,6 +282,14 @@ impl Source for MangaKatana {
 	}
 }
 
+/// The site answers 403 for covers and page images requested without its own
+/// Referer, and the app does not send one by default.
+impl ImageRequestProvider for MangaKatana {
+	fn get_image_request(&self, url: String, _context: Option<PageContext>) -> Result<Request> {
+		request(url)
+	}
+}
+
 impl DeepLinkHandler for MangaKatana {
 	fn handle_deep_link(&self, url: String) -> Result<Option<DeepLinkResult>> {
 		let Some(path) = url.strip_prefix(BASE_URL) else {
@@ -326,14 +335,19 @@ impl MigrationHandler for MangaKatana {
 	}
 }
 
-register_source!(MangaKatana, DeepLinkHandler, MigrationHandler);
+register_source!(
+	MangaKatana,
+	ImageRequestProvider,
+	DeepLinkHandler,
+	MigrationHandler
+);
 
 #[cfg(test)]
 mod test {
 	use super::MangaKatana;
 	use aidoku::{
-		DeepLinkHandler, DeepLinkResult, MigrationHandler, Source, alloc::string::ToString,
-		alloc::vec,
+		DeepLinkHandler, DeepLinkResult, ImageRequestProvider, MigrationHandler, PageContent,
+		Source, alloc::string::ToString, alloc::vec,
 	};
 	use aidoku_test::aidoku_test;
 
@@ -391,6 +405,26 @@ mod test {
 		assert_eq!(link("https://mangakatana.com/latest"), None);
 	}
 
+	/// The site answers 403 for covers requested without its own Referer.
+	#[aidoku_test]
+	fn cover_request_test() {
+		let source = MangaKatana;
+		let results = source
+			.get_search_manga_list(None, 1, vec![])
+			.expect("browse failed");
+		let cover = results
+			.entries
+			.into_iter()
+			.find_map(|manga| manga.cover)
+			.expect("no covers listed");
+		let response = source
+			.get_image_request(cover, None)
+			.expect("image request failed")
+			.send()
+			.expect("cover fetch failed");
+		assert_eq!(response.status_code(), 200);
+	}
+
 	#[aidoku_test]
 	fn search_details_pages_test() {
 		let source = MangaKatana;
@@ -411,5 +445,15 @@ mod test {
 		let chapter = chapters.into_iter().next_back().unwrap();
 		let pages = source.get_page_list(manga, chapter).expect("pages failed");
 		assert!(!pages.is_empty(), "no pages");
+
+		let PageContent::Url(url, _) = &pages[0].content else {
+			panic!("page is not a url");
+		};
+		let response = source
+			.get_image_request(url.clone(), None)
+			.expect("image request failed")
+			.send()
+			.expect("page image fetch failed");
+		assert_eq!(response.status_code(), 200);
 	}
 }

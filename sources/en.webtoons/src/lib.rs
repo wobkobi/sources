@@ -255,7 +255,7 @@ register_source!(Webtoons, ImageRequestProvider, DeepLinkHandler);
 #[cfg(test)]
 mod test {
 	use super::Webtoons;
-	use aidoku::{Source, alloc::string::ToString, alloc::vec};
+	use aidoku::{ImageRequestProvider, PageContent, Source, alloc::string::ToString, alloc::vec};
 	use aidoku_test::aidoku_test;
 
 	#[aidoku_test]
@@ -274,5 +274,46 @@ mod test {
 		assert!(!manga.title.is_empty(), "empty title");
 		let chapters = manga.chapters.expect("no chapters field");
 		assert!(!chapters.is_empty(), "no chapters listed");
+	}
+
+	/// Fetch a cover and a page the way the app does, since image hosts can refuse
+	/// requests that lack the right headers.
+	#[aidoku_test]
+	fn image_request_test() {
+		let source = Webtoons;
+		let results = source
+			.get_search_manga_list(None, 1, vec![])
+			.expect("browse failed");
+		let entry = results
+			.entries
+			.into_iter()
+			.next()
+			.expect("browse was empty");
+		let cover = entry.cover.clone().expect("no cover listed");
+
+		let manga = source
+			.get_manga_update(entry, true, true)
+			.expect("manga update failed");
+		let chapter = manga
+			.chapters
+			.clone()
+			.expect("no chapters")
+			.into_iter()
+			.rev()
+			.find(|chapter| !chapter.locked)
+			.expect("no unlocked chapter");
+		let pages = source.get_page_list(manga, chapter).expect("pages failed");
+		let PageContent::Url(page_url, context) = &pages.first().expect("no pages").content else {
+			panic!("page is not a url");
+		};
+
+		for (url, context) in [(cover, None), (page_url.clone(), context.clone())] {
+			let response = source
+				.get_image_request(url.clone(), context)
+				.expect("image request failed")
+				.send()
+				.expect("image fetch failed");
+			assert_eq!(response.status_code(), 200, "{url}");
+		}
 	}
 }
