@@ -547,4 +547,44 @@ mod test {
 			.expect("page list failed");
 		assert!(!pages.is_empty(), "no pages");
 	}
+
+	/// Fetch a cover and a page with no extra headers, as the app does for a source
+	/// without an image request handler.
+	#[aidoku_test]
+	fn image_request_test() {
+		let source = AsuraScans::new();
+		let results = source
+			.get_search_manga_list(None, 1, vec![])
+			.expect("browse failed");
+		let entry = results
+			.entries
+			.into_iter()
+			.next()
+			.expect("browse was empty");
+		let cover = entry.cover.clone().expect("no cover listed");
+
+		let manga = source
+			.get_manga_update(entry, true, true)
+			.expect("manga update failed");
+		let chapter = manga
+			.chapters
+			.clone()
+			.expect("no chapters")
+			.into_iter()
+			.rev()
+			.find(|chapter| !chapter.locked)
+			.expect("no unlocked chapter");
+		let pages = source.get_page_list(manga, chapter).expect("pages failed");
+		let PageContent::Url(page_url, _) = &pages.first().expect("no pages").content else {
+			panic!("page is not a url");
+		};
+
+		for url in [cover, page_url.clone()] {
+			let response = Request::get(url.clone())
+				.expect("image request failed")
+				.send()
+				.expect("image fetch failed");
+			assert_eq!(response.status_code(), 200, "{url}");
+		}
+	}
 }
